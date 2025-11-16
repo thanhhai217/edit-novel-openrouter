@@ -1,6 +1,140 @@
 let currentAbortController = null;
 let isPaused = false;
 let processLogs = [];
+let allModels = [];
+let allProviders = {};
+
+document.addEventListener('DOMContentLoaded', async function() {
+    await loadModels();
+    await loadAllModels();
+});
+
+async function loadModels() {
+    try {
+        const response = await fetch('/models');
+        if (response.ok) {
+            allModels = await response.json();
+            populateSelect(allModels);
+            await loadSavedModel();
+        } else {
+            console.error('Failed to load models');
+            document.getElementById('ai_model').innerHTML = '<option value="">Không tải được models</option>';
+        }
+    } catch (error) {
+        console.error('Error loading models:', error);
+        document.getElementById('ai_model').innerHTML = '<option value="">Lỗi tải models</option>';
+    }
+}
+
+async function loadAllModels() {
+    try {
+        const response = await fetch('/all_models');
+        if (response.ok) {
+            allProviders = await response.json();
+            populateSidebar(allProviders);
+        } else {
+            console.error('Failed to load all models');
+            document.getElementById('models-container').innerText = 'Không tải được models';
+        }
+    } catch (error) {
+        console.error('Error loading all models:', error);
+        document.getElementById('models-container').innerText = 'Lỗi tải models';
+    }
+}
+
+function populateSidebar(providers) {
+    const container = document.getElementById('models-container');
+    container.innerHTML = '';
+    let selectedModel = document.getElementById('ai_model').value;
+    Object.keys(providers).sort().forEach(provider => {
+        const providerDiv = document.createElement('div');
+        providerDiv.className = 'provider';
+        const providerHeader = document.createElement('h3');
+        providerHeader.textContent = provider.toUpperCase();
+        providerHeader.addEventListener('click', () => {
+            const modelsDiv = providerDiv.querySelector('.models');
+            modelsDiv.style.display = modelsDiv.style.display === 'none' ? 'block' : 'none';
+        });
+        providerDiv.appendChild(providerHeader);
+        const modelsDiv = document.createElement('div');
+        modelsDiv.className = 'models';
+        providers[provider].forEach(model => {
+            const modelDiv = document.createElement('div');
+            modelDiv.className = 'model';
+            const priceIn = '$' + model.pricing.input.toFixed(8) + '/1k in';
+            const priceOut = '$' + model.pricing.output.toFixed(8) + '/1k out';
+            modelDiv.textContent = `${model.name} (${priceIn}, ${priceOut})`;
+            modelDiv.setAttribute('data-id', model.id);
+            if (model.id === selectedModel) {
+                modelDiv.classList.add('selected');
+            }
+            modelDiv.addEventListener('click', async () => {
+                document.getElementById('ai_model').value = model.id;
+                document.querySelectorAll('.model.selected').forEach(el => el.classList.remove('selected'));
+                modelDiv.classList.add('selected');
+                await saveModel(model.id);
+            });
+            modelsDiv.appendChild(modelDiv);
+        });
+        providerDiv.appendChild(modelsDiv);
+        container.appendChild(providerDiv);
+    });
+}
+
+function populateSelect(models) {
+    const select = document.getElementById('ai_model');
+    select.innerHTML = '<option value="">Chọn AI model...</option>';
+    models.forEach(model => {
+        const option = document.createElement('option');
+        option.value = model.id;
+        option.textContent = model.name;
+        select.appendChild(option);
+    });
+}
+
+async function loadSavedModel() {
+    try {
+        const response = await fetch('/get_saved_model');
+        if (response.ok) {
+            const savedModel = await response.text();
+            if (savedModel) {
+                document.getElementById('ai_model').value = savedModel;
+            }
+        }
+    } catch (error) {
+        console.error('Error loading saved model:', error);
+    }
+}
+
+document.getElementById('ai_model').addEventListener('change', async function() {
+    const selectedModel = this.value;
+    if (selectedModel) {
+        await saveModel(selectedModel);
+        updateSidebarSelection(selectedModel);
+    }
+});
+
+function updateSidebarSelection(modelId) {
+    document.querySelectorAll('.model.selected').forEach(el => el.classList.remove('selected'));
+    const modelDiv = document.querySelector(`.model[data-id="${modelId}"]`);
+    if (modelDiv) {
+        modelDiv.classList.add('selected');
+    }
+}
+
+async function saveModel(model) {
+    try {
+        await fetch('/save_model', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ model })
+        });
+    } catch (error) {
+        console.error('Error saving model:', error);
+    }
+}
 
 document.getElementById('edit-form').onsubmit = async function(e) {
     e.preventDefault();

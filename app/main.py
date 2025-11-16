@@ -1,10 +1,12 @@
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, Form, Request, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pathlib import Path
+import json
 import shutil
 import time
+import os
 import re
 from urllib.parse import urlparse
 from dotenv import load_dotenv
@@ -12,10 +14,10 @@ from dotenv import load_dotenv
 from app.services.chapter_screenshot import get_chapter_urls, screenshot_chapter
 from app.services.image_crop import crop_image
 from app.services.ocr import ocr_image
-from app.services.gemini_edit import edit_with_gemini
+from app.services.openrouter_edit import edit_with_openrouter
 from app.services.api_update import update_novel_content
 from app.services.telegram_notify import send_telegram_message
-from app.services.context_profile_manager import check_and_create_profile, update_profile_stats
+from app.services.context_profile_manager import check_and_create_profile
 
 # Load environment variables from .env file
 load_dotenv()
@@ -48,7 +50,8 @@ async def process_novel(
     request: Request,
     novel_url: str = Form(...),
     start_chapter: int = Form(...),
-    end_chapter: int = Form(...)
+    end_chapter: int = Form(...),
+    ai_model: str = Form(...)
 ):
     async def event_stream():
         output_dir = Path(__file__).parent.parent / "novel-output-file"
@@ -97,14 +100,17 @@ async def process_novel(
                 print(f"[MAIN ERROR] OCR failed: {e}")
                 ocr_text = ""
 
-            # Gemini AI
+            # OpenRouter AI
             try:
-                edited_text = edit_with_gemini(ocr_text)
-                yield f"[GEMINI] Done editing {chapter_url}\n"
-                print(f"[MAIN] Gemini editing completed: {len(edited_text)} characters")
+                yield f"[OPENROUTER] Using model: {ai_model}\n"
+                edited_text, cost_log = edit_with_openrouter(ocr_text, ai_model)
+                if cost_log:
+                    yield f"{cost_log}\n"
+                yield f"[OPENROUTER] Done editing {chapter_url}\n"
+                print(f"[MAIN] OpenRouter editing completed: {len(edited_text)} characters")
             except Exception as e:
-                yield f"[GEMINI ERROR] {chapter_url}: {e}\n"
-                print(f"[MAIN ERROR] Gemini editing failed: {e}")
+                yield f"[OPENROUTER ERROR] {chapter_url}: {e}\n"
+                print(f"[MAIN ERROR] OpenRouter editing failed: {e}")
                 edited_text = ""
 
             # Extract info
@@ -124,11 +130,11 @@ async def process_novel(
                     yield f"[PROFILE ERROR] Could not create profile: {e}\n"
                     print(f"[MAIN ERROR] Profile creation failed: {e}")
 
-            # Clean Gemini output
-            unwanted = "Tuyệt vời! Dưới đây là bản biên tập lại của chương truyện, đã cố gắng tối ưu để câu từ mượt mà, tự nhiên và phù hợp với thể loại võ hiệp"
+            # Clean edited output if needed (adjust for different models)
+            # unwanted = "Tuyệt vời! Dưới đây là bản biên tập lại của chương truyện, đã cố gắng tối ưu để câu từ mượt mà, tự nhiên và phù hợp với thể loại võ hiệp"
             content_clean = edited_text.strip()
-            if content_clean.startswith(unwanted):
-                content_clean = content_clean[len(unwanted):].lstrip('\n').lstrip()
+            # if content_clean.startswith(unwanted):
+            #     content_clean = content_clean[len(unwanted):].lstrip('\n').lstrip()
 
             # Save txt
             txt_content = (
@@ -204,3 +210,118 @@ async def get_process_status(process_id: str):
     if process_id in process_states:
         return process_states[process_id]
     return {"status": "not_found", "process_id": process_id}
+
+# Get curated OpenRouter models with real pricing
+@app.get("/models")
+async def get_curated_models():
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    curated_ids = [
+        "openai/gpt-4o",
+        "openai/gpt-4-turbo",
+        "anthropic/claude-3-haiku",
+        "anthropic/claude-3-5-sonnet",
+        "google/gemini-pro-1.5",
+        "google/gemini-flash-1.5",
+        "mistralai/mistral-medium",
+        "meta-llama/llama-3-70b-instruct",
+        "deepseek-ai/deepseek-v2-chat",
+        "qwen/qwen-2.5-72b-instruct",
+    ]
+    curated_names = {
+        "openai/gpt-4o": "GPT-4o (OpenAI)",
+        "openai/gpt-4-turbo": "GPT-4 Turbo (OpenAI)",
+        "anthropic/claude-3-haiku": "Claude 3 Haiku (Anthropic)",
+        "anthropic/claude-3-5-sonnet": "Claude 3 Sonnet (Anthropic)",
+        "google/gemini-pro-1.5": "Gemini-1.5 Pro (Google)",
+        "google/gemini-flash-1.5": "Gemini 1.5 Flash (Google)",
+        "mistralai/mistral-medium": "Mistral Medium (MistralAI)",
+        "meta-llama/llama-3-70b-instruct": "Llama 3 70B (Meta)",
+        "deepseek-ai/deepseek-v2-chat": "DeepSeek-V2 (DeepSeek)",
+        "qwen/qwen-2.5-72b-instruct": "Qwen2-72B (Qwen)",
+    }
+    if not api_key:
+        # Fallback without pricing
+        return [{"id": id_, "name": name} for id_, name in curated_names.items()]
+
+    try:
+        import requests
+        headers = {"Authorization": f"Bearer {api_key}"}
+        resp = requests.get("https://openrouter.ai/api/v1/models", headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        all_models = {m["id"]: m for m in data.get("data", [])}.get
+        curated_models = []
+        for id_ in curated_ids:
+            model = all_models[id_]
+            if model:
+                pricing = model.get("pricing", {})
+                input_price = pricing.get("prompt", 0)
+                output_price = pricing.get("completion", 0)
+            else:
+                input_price = output_price = 0
+            curated_models.append({
+                "id": id_,
+                "name": curated_names[id_],
+                "pricing": {"input": input_price, "output": output_price}
+            })
+        return curated_models
+    except Exception as e:
+        # Fallback
+        return [{"id": id_, "name": name} for id_, name in curated_names.items()]
+
+# Get all OpenRouter models grouped by provider
+@app.get("/all_models")
+async def get_all_models():
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        return {"error": "API key not configured"}
+
+    try:
+        import requests
+        headers = {"Authorization": f"Bearer {api_key}"}
+        resp = requests.get("https://openrouter.ai/api/v1/models", headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        models = data.get("data", [])
+        grouped = {}
+        for model in models:
+            provider = model["id"].split("/")[0]
+            if provider not in grouped:
+                grouped[provider] = []
+            pricing = model.get("pricing", {})
+            grouped[provider].append({
+                "id": model["id"],
+                "name": model.get("name", model["id"]),
+                "pricing": {
+                    "input": float(pricing.get("prompt", 0)),
+                    "output": float(pricing.get("completion", 0))
+                }
+            })
+        return grouped
+    except Exception as e:
+        return {"error": str(e)}
+
+# Save selected model
+@app.post("/save_model")
+async def save_selected_model(model_data: dict = Body(...)):
+    model = model_data["model"]
+    try:
+        config_path = Path(__file__).parent.parent / "config.json"
+        config = {"selected_model": model}
+        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        return {"status": "saved"}
+    except Exception as e:
+        return {"error": str(e)}
+
+# Get saved model
+@app.get("/get_saved_model")
+async def get_saved_model():
+    try:
+        config_path = Path(__file__).parent.parent / "config.json"
+        if config_path.exists():
+            import json
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            return config.get("selected_model", "")
+        return ""
+    except Exception as e:
+        return ""
